@@ -1,3 +1,4 @@
+// Nauterm modified this file to support symbol-only font fallbacks on Linux.
 use anyhow::{Context as _, Ok, Result};
 use collections::HashMap;
 use cosmic_text::{
@@ -64,6 +65,8 @@ struct CosmicTextSystemState {
 struct LoadedFont {
     font: Arc<CosmicTextFont>,
     features: CosmicFontFeatures,
+    #[cfg(target_os = "linux")]
+    has_m: bool,
     is_known_emoji_font: bool,
     /// resolved at load time so `layout_line` shares one chain across faces.
     /// `Arc` keeps clone cheap on the per-run hot path.
@@ -203,6 +206,17 @@ impl PlatformTextSystem for CosmicTextSystem {
             state.font_ids_by_family_cache[&key].as_ref()
         };
 
+        #[cfg(target_os = "linux")]
+        let primary_candidates: SmallVec<[FontId; 4]> = candidates
+            .iter()
+            .copied()
+            // The primary face supplies the width of 'm' for text layout.
+            // Keep icon-only faces available for explicit fallback.
+            .filter(|id| state.loaded_font(*id).has_m)
+            .collect();
+        #[cfg(target_os = "linux")]
+        let candidates = primary_candidates.as_slice();
+
         let ix = find_best_match(font, candidates, &state)?;
 
         Ok(candidates[ix])
@@ -319,10 +333,35 @@ impl CosmicTextSystemState {
             self.font_system.get_font_matches(&primary_attributes);
 
             for (fallback_id, fallback_name) in &*properties.fallback_chain {
-                let fallback_attributes = properties.attributes(*fallback_id, fallback_name);
+                let fallback_attributes =
+                    self.fallback_attributes(&properties, *fallback_id, fallback_name);
                 self.font_system.get_font_matches(&fallback_attributes);
             }
         }
+    }
+
+    fn fallback_attributes<'a>(
+        &self,
+        primary: &'a FontMatchProperties,
+        font_id: FontId,
+        family_name: &'a str,
+    ) -> Attrs<'a> {
+        let attrs = primary.attributes(font_id, family_name);
+        #[cfg(target_os = "linux")]
+        if !self.loaded_font(font_id).has_m
+            && let Some(face) = self
+                .font_system
+                .db()
+                .face(self.loaded_font(font_id).font.id())
+        {
+            // A symbol-only face may only ship in Regular. Cosmic Text's
+            // named-family match requires the requested weight to exist.
+            return attrs
+                .stretch(face.stretch)
+                .style(face.style)
+                .weight(face.weight);
+        }
+        attrs
     }
 
     #[profiling::function]
@@ -425,7 +464,9 @@ impl CosmicTextSystemState {
             // and emoji fonts often have no Latin glyphs, and they are exactly
             // what cosmic-text falls back to when the primary font lacks a
             // glyph.
-            if font.as_swash().charmap().map('m') == 0
+            let has_m = font.as_swash().charmap().map('m') != 0;
+            if !cfg!(target_os = "linux")
+                && !has_m
                 && !allowed_bad_font_names.contains(&postscript_name.as_str())
             {
                 continue;
@@ -436,6 +477,8 @@ impl CosmicTextSystemState {
             self.loaded_fonts.push(LoadedFont {
                 font,
                 features: cosmic_features.clone(),
+                #[cfg(target_os = "linux")]
+                has_m,
                 is_known_emoji_font: check_is_known_emoji_font(&postscript_name),
                 user_fallback_chain: Arc::clone(&user_fallback_chain),
             });
@@ -583,6 +626,8 @@ impl CosmicTextSystemState {
 
             let font_id = FontId(self.loaded_fonts.len());
             self.loaded_fonts.push(LoadedFont {
+                #[cfg(target_os = "linux")]
+                has_m: font.as_swash().charmap().map('m') != 0,
                 font,
                 features: CosmicFontFeatures::new(),
                 is_known_emoji_font: check_is_known_emoji_font(&face.post_script_name),
@@ -709,7 +754,9 @@ impl CosmicTextSystemState {
             let fallback_attrs: SmallVec<[Attrs<'_>; 4]> = properties
                 .fallback_chain
                 .iter()
-                .map(|(font_id, family_name)| properties.attributes(*font_id, family_name))
+                .map(|(font_id, family_name)| {
+                    self.fallback_attributes(&properties, *font_id, family_name)
+                })
                 .collect();
 
             let spans = if properties.fallback_chain.is_empty() {
